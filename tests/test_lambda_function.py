@@ -1155,6 +1155,81 @@ def test_slack_fields_needs_review(monkeypatch):
     assert "below action threshold or protected target" in _published_field(mock_publish, "Auto-remediation")
 
 
+def _ec2_event(severity, tags, count=1):
+    return {
+        "id": "t",
+        "type": "TestEC2Finding",
+        "severity": severity,
+        "accountId": "123456789012",
+        "region": "us-east-1",
+        "resource": {
+            "resourceType": "Instance",
+            "instanceDetails": {"instanceId": "i-0abc", "tags": tags, "networkInterfaces": [{"vpcId": "vpc-1"}]},
+        },
+        "service": {
+            "action": {"actionType": "NETWORK_CONNECTION", "networkConnectionAction": {"remoteIpDetails": {"ipAddressV4": "203.0.113.5"}}},
+            "count": count,
+            "eventFirstSeen": "x",
+            "eventLastSeen": "y",
+        },
+        "description": "d",
+    }
+
+
+EC2_ACTIONS = ["blacklist_ip", "blacklist_domain", "asg_detach_instance", "quarantine_instance", "snapshot_instance"]
+
+
+def _run_ec2_event(event, monkeypatch, actions=EC2_ACTIONS):
+    """Run the handler with every EC2 action mocked; returns (action mocks, publish_message mock)."""
+    monkeypatch.setenv("SLACK_WEB_HOOK_URL", "https://hooks.slack.com/services/test")
+    config_data = {"playbooks": {"playbook": [{"type": "TestEC2Finding", "actions": actions, "reliability": 5}]}}
+    names = ["blacklist_ip", "asg_detach_instance", "quarantine_instance", "snapshot_instance"]
+    mocks = {name: MagicMock(return_value=True) for name in names}
+    with (
+        patch("builtins.open", MagicMock()) as mock_open,
+        patch("GDPatrol.lambda_function.publish_message") as mock_publish,
+        patch("GDPatrol.lambda_function.resolve_domain_a_records", return_value=["203.0.113.6"]),
+        patch.multiple("GDPatrol.lambda_function", **mocks),
+    ):
+        mock_open.return_value.__enter__.return_value.read.return_value = json.dumps(config_data)
+        lambda_handler(event, None)
+    return mocks, mock_publish
+
+
+NAT_TAGS = [{"key": "Name", "value": "fck-nat"}, {"key": "Role", "value": "nat"}]
+
+
+@pytest.mark.parametrize("severity, count", [(8, 1), (5, 1), (2, 101)])
+def test_nat_instance_is_alert_only(monkeypatch, severity, count):
+    """Findings that would trigger actions on a NAT instance run none of them but always alert, even at severity <= 5."""
+    mocks, mock_publish = _run_ec2_event(_ec2_event(severity, NAT_TAGS, count), monkeypatch)
+    for mock in mocks.values():
+        mock.assert_not_called()
+    mock_publish.assert_called_once()
+    assert _published_field(mock_publish, "Status") == "alert-only"
+    auto = _published_field(mock_publish, "Auto-remediation")
+    assert "quarantine_instance" in auto and "NAT instance" in auto
+
+
+def test_nat_instance_below_action_threshold_stays_quiet(monkeypatch):
+    """A finding that would not have triggered any action doesn't start alerting because the target is a NAT instance."""
+    _, mock_publish = _run_ec2_event(_ec2_event(2, NAT_TAGS), monkeypatch)
+    mock_publish.assert_not_called()
+
+
+def test_nat_instance_without_playbook_keeps_no_playbook_status(monkeypatch):
+    _, mock_publish = _run_ec2_event(_ec2_event(8, NAT_TAGS), monkeypatch, actions=[])
+    assert _published_field(mock_publish, "Status") == "no-playbook"
+
+
+@pytest.mark.parametrize("tags", [[], [{"key": "Role", "value": "web"}], [{"key": "Name", "value": "nat"}]])
+def test_other_instances_are_still_remediated(monkeypatch, tags):
+    mocks, mock_publish = _run_ec2_event(_ec2_event(8, tags), monkeypatch)
+    for mock in mocks.values():
+        mock.assert_called()
+    assert _published_field(mock_publish, "Status") == "remediated"
+
+
 def test_slack_fields_no_playbook(monkeypatch):
     """A finding type with no playbook yields Status 'no-playbook' and no auto-remediation."""
     monkeypatch.setenv("SLACK_WEB_HOOK_URL", "https://hooks.slack.com/services/test")
