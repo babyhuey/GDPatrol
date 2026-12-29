@@ -46,6 +46,11 @@ GD_PATROL_NACL_LOCK_ID = "gdpatrol-nacl"
 # disable_sg_access. Comma-separated in GD_PATROL_PROTECTED_USERS; root is always protected.
 PROTECTED_USERS = {u.strip().lower() for u in os.environ.get("GD_PATROL_PROTECTED_USERS", "").split(",") if u.strip()} | {"root"}
 
+# EC2 instances with this tag are alert-only. A NAT instance carries every client's traffic, so
+# GuardDuty blames it for theirs; quarantining it cuts off the whole VPC, and its Auto Scaling
+# replacement can't start while the detached instance still holds the shared network interface.
+NAT_INSTANCE_TAG = ("Role", "nat")
+
 # Max ingress deny rules GDPatrol maintains per NACL. AWS default is 20 rules/direction,
 # raisable to 40 via the "Rules per network ACL" (L-2AEEBF1A) Service Quota. Set
 # GD_PATROL_NACL_RULE_LIMIT to match the account's actual quota so GDPatrol uses the
@@ -136,6 +141,7 @@ def enhance_message_with_claude(message_data: Dict[str, Any]) -> Dict[str, Any]:
         prompt = f"""You are a security expert triaging a GuardDuty finding that GDPatrol has already processed automatically. The alert data below reports GDPatrol's response in its "Status" and "Auto-remediation" fields:
 - Status "remediated": GDPatrol already executed the listed auto-remediation (e.g. blocked the source IP, quarantined the instance). Acknowledge what was done and recommend ONLY the human follow-up still needed — do NOT recommend actions GDPatrol already performed.
 - Status "needs-review": a playbook exists but GDPatrol did not fully act (below its action threshold, or a protected account). Note why, and advise whether a human should act manually.
+- Status "alert-only": the target is a NAT instance, so GDPatrol deliberately took no action. The traffic most likely belongs to a client behind it: recommend finding that client (e.g. from VPC flow logs), and do NOT recommend isolating or stopping the NAT instance unless it is itself compromised.
 - Status "no-playbook": nothing was auto-remediated — recommend the full investigation and remediation.
 
 Provide a concise analysis:
@@ -840,9 +846,11 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> None:
     instance_id = None
     vpc_id = None
     username = None
+    is_nat_instance = False
     if resource_type == "Instance":
         instance = event["resource"]["instanceDetails"]
         instance_id = instance["instanceId"]
+        is_nat_instance = NAT_INSTANCE_TAG in {(t.get("key"), t.get("value")) for t in instance.get("tags") or []}
         # A terminated instance has no ENIs; leave vpc_id None (skips quarantine) rather than crash.
         network_interfaces = instance.get("networkInterfaces") or []
         vpc_id = network_interfaces[0]["vpcId"] if network_interfaces else None
@@ -870,7 +878,11 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> None:
     successful_actions = 0
     total_config_actions = len(config_actions)
     actions_to_be_executed = 0
-    for action in config_actions:
+    if is_nat_instance:
+        logger.info(f"GDPatrol: {instance_id} is a NAT instance, skipping actions: {config_actions}")
+    # Same gate the EC2 actions use below, so exempting the instance never hides a finding they would have acted on.
+    actions_suppressed = is_nat_instance and bool(config_actions) and (severity + config_reliability >= 10 or count > 100)
+    for action in [] if is_nat_instance else config_actions:
         logger.info(f"GDPatrol: Action: {action}")
         if action == "blacklist_ip":
             if severity + config_reliability >= 10:
@@ -1007,6 +1019,8 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> None:
     # Status line: whether the configured playbook (if any) fully remediated the finding.
     if total_config_actions == 0:
         remediation_status = "no-playbook"
+    elif is_nat_instance:
+        remediation_status = "alert-only"
     elif successful_actions == total_config_actions:
         remediation_status = "remediated"
     else:
@@ -1025,6 +1039,8 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> None:
     actions_str = ", ".join(config_actions) if config_actions else "none"
     if remediation_status == "remediated":
         auto_remediation = f"{actions_str} → {target} (completed automatically)"
+    elif remediation_status == "alert-only":
+        auto_remediation = f"none — {instance_id} is a NAT instance; skipped {actions_str}"
     elif remediation_status == "needs-review":
         auto_remediation = (
             f"{actions_str} → {target}; only {successful_actions}/{actions_to_be_executed} ran (below action threshold or protected target)"
@@ -1049,7 +1065,7 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> None:
     # Notify on high severity, OR when an attempted action failed — decoupled from pure
     # severity so a partially-remediated finding is never silently dropped. Actions skipped
     # because they fell below the execution gate are by design and don't warrant an alert.
-    if severity > 5 or successful_actions < actions_to_be_executed:
+    if severity > 5 or successful_actions < actions_to_be_executed or actions_suppressed:
         publish_message(get_slack_web_hook_url(), json.dumps(guardduty_finding))
     logger.info(
         f"GDPatrol: Total actions: {total_config_actions} - Actions to be executed: {actions_to_be_executed} - Successful Actions: {successful_actions} - Finding ID:  {finding_id} - Finding Type: {finding_type}"

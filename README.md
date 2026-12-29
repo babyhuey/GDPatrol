@@ -146,6 +146,9 @@ providing a way to effectively yet simply modify the behavior by modifying the r
 The `disable_account` action has a stricter standalone gate — it requires severity >= 7 and a combined
 score above 13 — because no automated rollback exists for it.
 
+EC2 instances tagged `Role=nat` are alert-only. GDPatrol runs no actions on them, and posts to Slack whenever a finding
+would have triggered one. Restrict who can set that tag, since it switches off remediation for the instance.
+
 Some RDS finding types have higher reliability scores to ensure they trigger at lower severity thresholds:
 - Successful brute force: reliability 10 (always triggers)
 - Successful login from malicious/Tor IP: reliability 8

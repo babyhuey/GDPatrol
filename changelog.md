@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- EC2 instances tagged `Role=nat` are alert-only: GDPatrol runs no actions on them and always posts to Slack when a finding would have triggered one
 - GuardDuty finding-type coverage for S3 Protection, Lambda Protection, EC2/IAM anomalous-behavior and reputation findings, Runtime Monitoring, and EC2 Malware Protection (68 new playbook entries)
 - Kubernetes/EKS audit-log finding coverage with a new KUBERNETES_API_CALL IP-extraction branch (15 playbook entries)
 - Integration with AWS Bedrock Claude Sonnet for enhanced Slack message processing
